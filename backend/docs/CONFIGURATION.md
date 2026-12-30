@@ -2315,6 +2315,16 @@ acquisition raises `SandboxCapacityExceededError` before calling the SDK. This
 can protect a namespace ResourceQuota only when one Gateway process owns the
 provider and `replicas` does not exceed the quota's pod capacity.
 
+Without `thread_workspace`, the sandbox holds the thread's remote files.
+If an eviction is still deleting that sandbox, the Gateway returns HTTP 503
+and keeps the local thread data. Retry thread deletion after the eviction
+finishes. When retrying a failed deletion, the provider waits up to
+`ready_timeout` for termination or a 404. An unconfirmed retry keeps the
+slot occupied until deletion is confirmed or the original lifetime expires.
+With `overflow_policy: reject` and no thread workspace, evicting a warm
+sandbox to make room for a new one requires the same confirmation before
+the provider starts the replacement.
+
 **boxd Machine Sandbox** (runs each sandbox as an isolated [boxd](https://boxd.sh?ref=deer-flow) machine):
 
 ```yaml

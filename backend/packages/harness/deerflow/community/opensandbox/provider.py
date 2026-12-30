@@ -18,11 +18,11 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import timedelta
 from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import urlsplit
 
 from deerflow.config import get_app_config
@@ -59,6 +59,13 @@ _SKILL_CATEGORIES = (SkillCategory.PUBLIC, SkillCategory.CUSTOM, SkillCategory.L
 # A thread view install that has not captured the host view yet.
 _NOT_CAPTURED = object()
 _PROTECTED_SKILLS_ROOTS = tuple(PurePosixPath(path) for path in ("/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/run", "/sbin", "/sys", "/usr", "/var", "/mnt/user-data", "/mnt/acp-workspace"))
+
+
+class _DeletionRetry(NamedTuple):
+    sandbox_id: str
+    key: str
+    remote_id: str
+    deadline: float
 
 
 class _SkillUploadError(RuntimeError):
@@ -151,7 +158,7 @@ def _positive_quantity(value: str) -> bool:
 
 
 def _import_manager() -> tuple[type[SandboxManagerSync], type[SandboxFilter]]:
-    """Import the SDK's lifecycle manager only when a thread workspace is configured."""
+    """Import the SDK's lifecycle manager only for workspace handoff or deletion checks."""
     from opensandbox.models.sandboxes import SandboxFilter
     from opensandbox.sync import SandboxManagerSync
 
@@ -160,6 +167,15 @@ def _import_manager() -> tuple[type[SandboxManagerSync], type[SandboxFilter]]:
 
 def _is_not_found(exc: Exception) -> bool:
     return getattr(exc, "status_code", None) == 404
+
+
+def _remote_terminated(manager: SandboxManagerSync, remote_id: str) -> bool:
+    try:
+        return str(manager.get_sandbox_info(remote_id).status.state).lower() == "terminated"
+    except Exception as exc:
+        if _is_not_found(exc):
+            return True
+        raise
 
 
 def _claim_name(workspace: Mapping[str, Any], sandbox_id: str) -> str:
@@ -230,8 +246,8 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         self._thread_sandboxes: dict[tuple[str, str], str] = {}
         self._warm_pool: dict[str, tuple[OpenSandboxSandbox, float]] = {}
         self._reserved_creates: set[str] = set()
-        # Remotes out of the pool whose deletion is not confirmed yet: id -> monotonic release time,
-        # or None while the deletion runs or when the remote has no server-side lifetime.
+        # A retirement is in flight (None) or retryable until its monotonic deadline
+        # (math.inf for remotes without a server-side lifetime). Both consume a slot.
         self._retiring: dict[str, float | None] = {}
         self._pending_deletions: dict[str, dict[str, str]] = {}
         self._acquire_serializer: AcquireSerializer[str] = AcquireSerializer(thread_name_prefix="opensandbox-acquire-wait")
@@ -398,38 +414,127 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         super()._start_idle_checker()
 
     def _active_count_locked(self) -> int:
-        return len(self._sandboxes)
+        # A remote still consumes a slot until deletion is confirmed or its lifetime ends.
+        return len(self._sandboxes) + self._retiring_count_locked()
+
+    def _pop_warm_for_retirement_locked(self, sandbox_id: str) -> tuple[str, OpenSandboxSandbox]:
+        # A thread can acquire another remote while the previous one is still retiring.
+        _, entry = super()._pop_warm_for_retirement_locked(sandbox_id)
+        return self._mark_retiring_locked(entry), entry
 
     def _destroy_warm_entry(self, sandbox_id: str, entry: OpenSandboxSandbox, *, reason: str) -> None:
         self._retire(sandbox_id, entry, reason=reason)
 
-    def _warm_entries_retiring_locked(self, sandbox_ids: list[str]) -> None:
-        for sandbox_id in sandbox_ids:
-            self._retiring[sandbox_id] = None
-
-    def _retire(self, sandbox_id: str, sandbox: OpenSandboxSandbox, *, reason: str) -> bool:
+    def _retire(self, retiring_key: str, sandbox: OpenSandboxSandbox, *, reason: str, require_confirmation: bool = False) -> bool:
         """Destroy a remote that left the warm pool; it stays counted until deletion is confirmed."""
         try:
             sandbox.destroy()
+            if require_confirmation:
+                # destroy() closes its client even when the remote is still Stopping.
+                with closing(self._new_deletion_manager()) as manager:
+                    self._confirm_deletion(manager, sandbox.remote_id)
         except Exception as exc:
             lifetime = self._config["sandbox_timeout"]
             with self._lock:
-                if sandbox_id in self._retiring:
-                    self._retiring[sandbox_id] = None if lifetime is None else time.monotonic() + lifetime
-            if lifetime is None:
-                logger.warning("Error destroying OpenSandbox %s (reason=%s): %s; its slot stays occupied until the Gateway restarts", sandbox.id, reason, exc)
-            else:
-                logger.warning("Error destroying OpenSandbox %s (reason=%s): %s; its slot stays occupied until its server-side lifetime ends", sandbox.id, reason, exc)
+                confirmed = retiring_key not in self._retiring
+                if not confirmed:
+                    self._retiring[retiring_key] = math.inf if lifetime is None else time.monotonic() + lifetime
+                shutting_down = self._shutdown_called
+            if confirmed:
+                logger.info("OpenSandbox %s deletion raised %s after workspace handoff confirmed termination (reason=%s)", sandbox.id, type(exc).__name__, reason)
+                return True
+            if shutting_down:
+                self._retry_shutdown_deletions()
+                with self._lock:
+                    return retiring_key not in self._retiring
+            fallback = "the Gateway restarts" if lifetime is None else "its server-side lifetime ends"
+            logger.warning("Error destroying OpenSandbox %s (reason=%s): %s; its slot stays occupied until deletion is confirmed or %s", sandbox.id, reason, exc, fallback)
             return False
         with self._lock:
-            self._retiring.pop(sandbox_id, None)
+            self._clear_retiring_locked(sandbox.id, retiring_key)
         return True
 
     def _mark_retiring_locked(self, sandbox: OpenSandboxSandbox) -> str:
         """Count an untracked remote against the hard cap until ``_retire`` confirms its deletion."""
         key = f"{sandbox.id}#{uuid.uuid4().hex[:8]}"
         self._retiring[key] = None
+        # Handoff must be able to match this generation before the first DELETE starts.
+        self._pending_deletions.setdefault(sandbox.id, {})[key] = sandbox.remote_id
         return key
+
+    def _claim_deletion_retries_locked(self, sandbox_id: str) -> list[_DeletionRetry]:
+        retries = []
+        for key, remote_id in self._pending_deletions.get(sandbox_id, {}).items():
+            deadline = self._retiring.get(key)
+            if deadline is not None:
+                # A manager retry owns the remote just like the original DELETE.
+                self._retiring[key] = None
+                retries.append(_DeletionRetry(sandbox_id, key, remote_id, deadline))
+        return retries
+
+    def _wait_for_termination(self, check: Callable[[], bool]) -> bool:
+        deadline = time.monotonic() + self._config["ready_timeout"]
+        while not check():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(_HANDOFF_POLL_SECONDS, remaining))
+        return True
+
+    def _new_deletion_manager(self) -> SandboxManagerSync:
+        manager_cls, _ = _import_manager()
+        _, connection_config_cls, _ = self._get_sdk()
+        return manager_cls.create(self._new_connection_config(connection_config_cls))
+
+    def _confirm_deletion(self, manager: SandboxManagerSync, remote_id: str) -> None:
+        # DELETE may only have moved the remote to Stopping.
+        if not self._wait_for_termination(partial(_remote_terminated, manager, remote_id)):
+            raise SandboxCapacityExceededError("OpenSandbox deletion is still pending", transitioning=1, retry_after_seconds=self.CAPACITY_RETRY_AFTER_SECONDS)
+
+    def _retry_deletions(self, retries: list[_DeletionRetry]) -> Exception | None:
+        if not retries:
+            return None
+        manager = None
+        first_error = None
+        try:
+            manager = self._new_deletion_manager()
+            for retry in retries:
+                try:
+                    manager.kill_sandbox(retry.remote_id)
+                    self._confirm_deletion(manager, retry.remote_id)
+                except Exception as exc:
+                    if not _is_not_found(exc):
+                        if first_error is None:
+                            first_error = exc
+                        continue
+                with self._lock:
+                    self._clear_retiring_locked(retry.sandbox_id, retry.key)
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
+        finally:
+            if manager is not None:
+                try:
+                    manager.close()
+                except Exception as exc:
+                    logger.warning("Could not close OpenSandbox manager after deletion retry: %s", exc)
+            with self._lock:
+                for retry in retries:
+                    # Restore the original expiry only if handoff did not settle this generation.
+                    if retry.key in self._retiring:
+                        self._retiring[retry.key] = retry.deadline
+        return first_error
+
+    def _retry_shutdown_deletions(self) -> None:
+        # Shutdown skips in-flight requests. Their owners revisit cleanup on failure.
+        with self._lock:
+            if not self._shutdown_called or not self._pending_deletions:
+                return
+            self._retiring_count_locked()
+            retries = [retry for scope in self._pending_deletions for retry in self._claim_deletion_retries_locked(scope)]
+        error = self._retry_deletions(retries)
+        if error is not None:
+            logger.warning("Could not clean up pending OpenSandbox remotes during shutdown: %s", error)
 
     def _retire_scope_sandbox(self, sandbox: OpenSandboxSandbox, *, reason: str) -> None:
         """Untrack this exact active or warm remote so nothing reuses it, then destroy it."""
@@ -629,12 +734,10 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                 if total >= replicas:
                     if not self._warm_pool:
                         raise self._capacity_error_locked(replicas, retiring)
-                    warm_id, (warm, _) = min(self._warm_pool.items(), key=lambda item: item[1][1])
-                    self._warm_pool.pop(warm_id)
-                    self._retiring[warm_id] = None
-                    evicted = (warm_id, warm)
+                    warm_id = min(self._warm_pool, key=lambda key: self._warm_pool[key][1])
+                    evicted = self._pop_warm_for_retirement_locked(warm_id)
                 self._reserved_creates.add(sandbox_id)
-            if evicted is not None and not self._retire(evicted[0], evicted[1], reason="replica_enforcement"):
+            if evicted is not None and not self._retire(*evicted, reason="replica_enforcement", require_confirmation=self._config["thread_workspace"] is None):
                 # The evicted remote may still hold its slot: never create a replacement beside it.
                 with self._lock:
                     raise self._capacity_error_locked(replicas, self._retiring_count_locked())
@@ -658,12 +761,6 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
             self._reserved_creates.discard(sandbox_id)
 
     def _create_sandbox(self, sandbox_id: str, *, thread_id: str | None, user_id: str | None, purge: bool = False) -> OpenSandboxSandbox:
-        if self._config["overflow_policy"] != "reject":
-            replicas, total = self._replica_count()
-            if total >= replicas:
-                evicted = self._evict_oldest_warm()
-                self._log_replicas_soft_cap(replicas, sandbox_id, evicted)
-
         sandbox_cls, connection_config_cls, run_command_opts_cls = self._get_sdk()
         connection_config = self._new_connection_config(connection_config_cls)
         metadata = {"deer_flow_provider": "opensandbox"}
@@ -676,8 +773,21 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         if workspace is not None:
             claim = _claim_name(workspace, sandbox_id)
             metadata[THREAD_WORKSPACE_METADATA_KEY] = claim
-            self._release_stale_claim_holders(claim)
+            self._release_stale_claim_holders(claim, sandbox_id=sandbox_id)
             volumes = [_thread_workspace_volume(workspace, sandbox_id, discard_new_claim=purge)]
+
+        # Workspace handoff may have just freed a retiring slot.
+        if self._config["overflow_policy"] != "reject":
+            replicas, total = self._replica_count()
+            if total >= replicas:
+                evicted = self._evict_oldest_warm()
+                self._log_replicas_soft_cap(replicas, sandbox_id, evicted)
+
+        # Handoff or eviction may have blocked while shutdown drained the pool.
+        with self._lock:
+            if self._shutdown_called:
+                raise RuntimeError("OpenSandboxProvider shut down during acquire")
+
         remote = sandbox_cls.create(
             self._config["image"],
             timeout=None if self._config["sandbox_timeout"] is None else timedelta(seconds=self._config["sandbox_timeout"]),
@@ -722,7 +832,7 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         )
         return sandbox
 
-    def _release_stale_claim_holders(self, claim: str) -> None:
+    def _release_stale_claim_holders(self, claim: str, *, sandbox_id: str) -> None:
         """Terminate remotes that still mount ``claim`` and wait until they are gone.
 
         A remote from an earlier Gateway process (an ungraceful restart) or a
@@ -731,12 +841,43 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         that remote's lifetime ends. Like the warm pool, this assumes one
         Gateway process serves a thread at a time.
         """
+        with self._lock:
+            unlisted = set(self._pending_deletions.get(sandbox_id, {}).values())
+        pending: set[str] = set()
+
+        def confirm_terminated(remote_id: str) -> None:
+            pending.discard(remote_id)
+            # An in-flight or timed-out eviction can still count this generation.
+            with self._lock:
+                for key, target in list(self._pending_deletions.get(sandbox_id, {}).items()):
+                    if target == remote_id:
+                        self._clear_retiring_locked(sandbox_id, key)
+
+        def holders_gone() -> bool:
+            for remote_id in sorted(pending):
+                if _remote_terminated(manager, remote_id):
+                    confirm_terminated(remote_id)
+            return not pending
+
         manager_cls, filter_cls = _import_manager()
         _, connection_config_cls, _ = self._get_sdk()
         manager = manager_cls.create(self._new_connection_config(connection_config_cls))
         try:
             infos = manager.list_sandbox_infos(filter_cls(metadata={THREAD_WORKSPACE_METADATA_KEY: claim}, page_size=50)).sandbox_infos
-            pending = {str(info.id) for info in infos if str(info.status.state).lower() != "terminated"}
+            for info in infos:
+                unlisted.discard(str(info.id))
+                if str(info.status.state).lower() == "terminated":
+                    confirm_terminated(str(info.id))
+                else:
+                    pending.add(str(info.id))
+            # A lost DELETE response can leave a counted remote absent from the
+            # listing. Only a direct confirmation settles that generation.
+            for remote_id in sorted(unlisted):
+                try:
+                    if _remote_terminated(manager, remote_id):
+                        confirm_terminated(remote_id)
+                except Exception as exc:
+                    logger.warning("Could not confirm pending OpenSandbox deletion for %s (%s)", sandbox_id, type(exc).__name__)
             if not pending:
                 return
             logger.warning("Terminating %d earlier OpenSandbox remote(s) that still mount workspace claim %s", len(pending), claim)
@@ -746,22 +887,9 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                 except Exception as exc:
                     if not _is_not_found(exc):
                         raise
-            deadline = time.monotonic() + self._config["ready_timeout"]
-            while True:
-                for remote_id in sorted(pending):
-                    try:
-                        state = str(manager.get_sandbox_info(remote_id).status.state).lower()
-                    except Exception as exc:
-                        if not _is_not_found(exc):
-                            raise
-                        state = "terminated"
-                    if state == "terminated":
-                        pending.discard(remote_id)
-                if not pending:
-                    return
-                if time.monotonic() >= deadline:
-                    raise RuntimeError(f"Earlier OpenSandbox remote(s) still hold workspace claim {claim}; retry shortly")
-                time.sleep(_HANDOFF_POLL_SECONDS)
+                    confirm_terminated(remote_id)
+            if not self._wait_for_termination(holders_gone):
+                raise RuntimeError(f"Earlier OpenSandbox remote(s) still hold workspace claim {claim}; retry shortly")
         finally:
             manager.close()
 
@@ -864,6 +992,10 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                 with self._acquire_serializer.hold(sandbox_id):
                     with self._lock:
                         self._retiring_count_locked()
+                        # A successful purge lets the Gateway remove the local thread.
+                        # An in-flight eviction still owns its DELETE and may fail.
+                        if any(self._retiring[key] is None for key in self._pending_deletions.get(sandbox_id, {})):
+                            raise SandboxCapacityExceededError("OpenSandbox deletion is in progress", transitioning=1, retry_after_seconds=self.CAPACITY_RETRY_AFTER_SECONDS)
                         active = self._sandboxes.pop(sandbox_id, None)
                         warm = self._warm_pool.pop(sandbox_id, None)
                         remotes = [remote for remote in (active, warm[0] if warm is not None else None) if remote is not None]
@@ -871,15 +1003,8 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                             remotes = remotes[:1]
                         for key in [key for key, value in self._thread_sandboxes.items() if value == sandbox_id]:
                             self._thread_sandboxes.pop(key, None)
-                        existing_pending = self._pending_deletions.get(sandbox_id)
-                        retrying = list(existing_pending.items()) if existing_pending else []
-                        newly_retiring = []
-                        if remotes:
-                            pending = self._pending_deletions.setdefault(sandbox_id, {})
-                            for sandbox in remotes:
-                                retiring_key = self._mark_retiring_locked(sandbox)
-                                pending[retiring_key] = sandbox.remote_id
-                                newly_retiring.append((retiring_key, sandbox))
+                        retrying = self._claim_deletion_retries_locked(sandbox_id)
+                        newly_retiring = [(self._mark_retiring_locked(sandbox), sandbox) for sandbox in remotes]
 
                     first_error: Exception | None = None
                     for retiring_key, sandbox in newly_retiring:
@@ -889,39 +1014,18 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                             lifetime = self._config["sandbox_timeout"]
                             with self._lock:
                                 if retiring_key in self._retiring:
-                                    self._retiring[retiring_key] = None if lifetime is None else time.monotonic() + lifetime
+                                    self._retiring[retiring_key] = math.inf if lifetime is None else time.monotonic() + lifetime
                             if first_error is None:
                                 first_error = exc
                         else:
                             with self._lock:
                                 self._clear_retiring_locked(sandbox_id, retiring_key)
 
-                    if retrying:
-                        manager = None
-                        try:
-                            manager_cls, _ = _import_manager()
-                            _, connection_config_cls, _ = self._get_sdk()
-                            manager = manager_cls.create(self._new_connection_config(connection_config_cls))
-                            for retiring_key, remote_id in retrying:
-                                try:
-                                    manager.kill_sandbox(remote_id)
-                                except Exception as exc:
-                                    if not _is_not_found(exc):
-                                        if first_error is None:
-                                            first_error = exc
-                                        continue
-                                with self._lock:
-                                    self._clear_retiring_locked(sandbox_id, retiring_key)
-                        except Exception as exc:
-                            if first_error is None:
-                                first_error = exc
-                        finally:
-                            if manager is not None:
-                                try:
-                                    manager.close()
-                                except Exception:
-                                    logger.warning("Failed to close OpenSandbox manager after thread deletion retry", exc_info=True)
+                    retry_error = self._retry_deletions(retrying)
+                    if first_error is None:
+                        first_error = retry_error
                     if first_error is not None:
+                        self._retry_shutdown_deletions()
                         raise first_error
 
             yield destroy_live_remotes
@@ -968,11 +1072,10 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
         sandbox = warm_entry[0]
         if not sandbox.ping():
             with self._lock:
-                removed = self._warm_pool.pop(sandbox_id, None)
-                if removed is not None:
-                    self._retiring[sandbox_id] = None
-            if removed is not None:
-                self._destroy_warm_entry(sandbox_id, removed[0], reason="health_check_failed")
+                if self._warm_pool.get(sandbox_id) is not warm_entry:
+                    return None
+                retiring_key, removed = self._pop_warm_for_retirement_locked(sandbox_id)
+            self._destroy_warm_entry(retiring_key, removed, reason="health_check_failed")
             return None
         with self._lock:
             removed = self._warm_pool.pop(sandbox_id, None)
@@ -1419,9 +1522,11 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
 
     def shutdown(self) -> None:
         with self._lock:
-            if self._shutdown_called:
-                return
+            already_shutdown = self._shutdown_called
             self._shutdown_called = True
+        if already_shutdown:
+            self._retry_shutdown_deletions()
+            return
         try:
             self._stop_idle_checker()
         except Exception:
@@ -1429,37 +1534,14 @@ class OpenSandboxProvider(WarmPoolLifecycleMixin[OpenSandboxSandbox], SandboxPro
                 self._shutdown_called = False
             raise
         with self._lock:
-            if self._pending_deletions:
-                self._retiring_count_locked()
             sandboxes = list(self._sandboxes.values()) + [entry for entry, _ in self._warm_pool.values()]
-            pending_remote_ids = [remote_id for pending in self._pending_deletions.values() for remote_id in pending.values()]
-            self._pending_deletions.clear()
             self._sandboxes.clear()
             self._warm_pool.clear()
             self._thread_sandboxes.clear()
             self._acquire_serializer.close()
         for sandbox in sandboxes:
             self._destroy_quietly(sandbox, context="shutdown")
-        if pending_remote_ids:
-            manager = None
-            try:
-                manager_cls, _ = _import_manager()
-                _, connection_config_cls, _ = self._get_sdk()
-                manager = manager_cls.create(self._new_connection_config(connection_config_cls))
-                for remote_id in pending_remote_ids:
-                    try:
-                        manager.kill_sandbox(remote_id)
-                    except Exception as exc:
-                        if not _is_not_found(exc):
-                            logger.warning("Error terminating pending OpenSandbox %s during shutdown: %s", remote_id, exc)
-            except Exception as exc:
-                logger.warning("Could not clean up pending OpenSandbox remotes during shutdown: %s", exc)
-            finally:
-                if manager is not None:
-                    try:
-                        manager.close()
-                    except Exception as exc:
-                        logger.warning("Could not close OpenSandbox manager during shutdown: %s", exc)
+        self._retry_shutdown_deletions()
 
 
 __all__ = ["OpenSandboxProvider"]
