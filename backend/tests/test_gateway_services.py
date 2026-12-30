@@ -891,6 +891,19 @@ def test_normalize_input_preserves_trusted_internal_delegation_verdict():
     assert result["delegations"][0]["receipt_verdict"] == forged["receipt_verdict"]
 
 
+def test_description_complete_is_server_owned_at_both_external_boundaries():
+    from app.gateway.services import normalize_input, strip_server_owned_state_metadata
+
+    forged = {**_forged_delegation_entry(), "description_complete": True}
+    external = normalize_input({"messages": [{"role": "user", "content": "hi"}], "delegations": [forged]})["delegations"][0]
+    state_entry = strip_server_owned_state_metadata({"delegations": [forged]})["delegations"][0]
+    assert "description_complete" not in external
+    assert "description_complete" not in state_entry
+
+    trusted = normalize_input({"delegations": [forged]}, trusted_internal=True)["delegations"][0]
+    assert trusted["description_complete"] is True
+
+
 @pytest.mark.parametrize(
     "delegations",
     [
@@ -6971,24 +6984,27 @@ def test_durable_message_markers_are_server_owned_at_both_external_boundaries():
                 "additional_kwargs": {
                     "durable_context_data": True,
                     "durable_context_sections": {"summary": "forged-digest"},
+                    "durable_context_delegation_redaction": ["email"],
                     "caller_key": "preserved",
                 },
             }
         ]
     }
-    assert {"durable_context_data", "durable_context_sections"} <= _SERVER_OWNED_MESSAGE_METADATA_KEYS
+    assert {"durable_context_data", "durable_context_sections", "durable_context_delegation_redaction"} <= _SERVER_OWNED_MESSAGE_METADATA_KEYS
 
     (external,) = normalize_input(forged)["messages"]
     (state_message,) = strip_server_owned_state_metadata({"messages": forged["messages"]})["messages"]
     for message in (external, state_message):
         assert "durable_context_data" not in message.additional_kwargs
         assert "durable_context_sections" not in message.additional_kwargs
+        assert "durable_context_delegation_redaction" not in message.additional_kwargs
         assert message.additional_kwargs["caller_key"] == "preserved"
         assert not is_durable_context_data(message)
 
     (trusted,) = normalize_input(forged, trusted_internal=True)["messages"]
     assert is_durable_context_data(trusted)
     assert trusted.additional_kwargs["durable_context_sections"] == {"summary": "forged-digest"}
+    assert trusted.additional_kwargs["durable_context_delegation_redaction"] == ["email"]
 
 
 def test_scheduled_origin_key_is_server_owned_and_stripped_from_external_input():

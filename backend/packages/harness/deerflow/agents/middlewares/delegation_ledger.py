@@ -9,7 +9,8 @@ from typing import Any
 
 from langchain_core.messages import AnyMessage
 
-from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
+from deerflow.agents.middlewares.message_utils import is_genuine_user_message
+from deerflow.agents.middlewares.pii_redaction_middleware import active_pii_detectors, redact_text, redact_text_excerpts
 from deerflow.agents.middlewares.receipt_verification import render_citation_verdict, validate_receipt_verdict
 from deerflow.agents.middlewares.tool_call_args import pair_tool_call_results
 from deerflow.agents.thread_state import DelegationEntry
@@ -24,6 +25,7 @@ _DESCRIPTION_CAP = 200
 _LEDGER_RENDER_CHAR_BUDGET = 6000
 _LEDGER_ENTRY_RESULT_RENDER_CAP = 120
 _COMPACTED_EXCERPT_CAP = 400
+_OMITTED_LEGACY_DESCRIPTION = "[description omitted]"
 _STATUS_ONLY_RESULT_BRIEFS = {
     "failed": "Task failed.",
     "cancelled": "Task cancelled by user.",
@@ -115,13 +117,16 @@ def extract_delegations(messages: list[AnyMessage]) -> list[DelegationEntry]:
             continue
         tool_call_id = occurrence.call_id
         args = occurrence.args
+        description = str(args.get("description") or args.get("prompt") or "")
         entry: DelegationEntry = {
             "id": tool_call_id,
-            "description": str(args.get("description") or args.get("prompt") or "")[:_DESCRIPTION_CAP],
+            "description": description,
             "subagent_type": str(args.get("subagent_type") or ""),
             "status": "in_progress",
             "created_at": now,
         }
+        if len(description) >= _DESCRIPTION_CAP:
+            entry["description_complete"] = True
         if isinstance(occurrence.message.id, str) and occurrence.message.id:
             entry["dispatch_message_id"] = occurrence.message.id
         entries.append(entry)
@@ -160,7 +165,7 @@ def _fits_budget(lines: list[str], candidate: str, max_chars: int) -> bool:
     return len("\n".join([*lines, candidate])) <= max_chars
 
 
-def _render_acceptance_gaps(verdict: AcceptanceVerdict) -> str:
+def _render_acceptance_gaps(verdict: AcceptanceVerdict, *, pii_redaction_config: PiiRedactionConfig | None = None) -> str:
     """Keep one actionable example of each unresolved kind after compaction.
 
     Criteria and details are untrusted durable data. Bound and escape each
@@ -172,8 +177,10 @@ def _render_acceptance_gaps(verdict: AcceptanceVerdict) -> str:
     for checked, marker in ((True, "does not hold"), (False, "UNVERIFIED")):
         leaf = next((leaf for leaf in gaps if leaf["checked"] == checked), None)
         if leaf is not None:
-            criterion = _escape_context_text(_bound_text(leaf["criterion"], 160))
-            detail = _escape_context_text(_bound_text(leaf["detail"], 120))
+            criterion_text = redact_text(leaf["criterion"], pii_redaction_config) or ""
+            detail_text = redact_text(leaf["detail"], pii_redaction_config) or ""
+            criterion = _escape_context_text(_bound_text(criterion_text, 160))
+            detail = _escape_context_text(_bound_text(detail_text, 120))
             rendered.append(f"[{marker}] {criterion} — {detail}")
     omitted = len(gaps) - len(rendered)
     if omitted:
@@ -181,9 +188,95 @@ def _render_acceptance_gaps(verdict: AcceptanceVerdict) -> str:
     return "; ".join(rendered)
 
 
-def _render_entry_line(entry: DelegationEntry) -> str:
+def is_potentially_clipped_description(entry: DelegationEntry) -> bool:
+    """True when an entry may hold a legacy 200-char truncated description."""
+    description = entry.get("description")
+    return isinstance(description, str) and len(description) == _DESCRIPTION_CAP and entry.get("description_complete") is not True
+
+
+def recover_delegation_descriptions(entries: list[DelegationEntry], messages: list[AnyMessage]) -> tuple[list[DelegationEntry], list[DelegationEntry]]:
+    """Recover full descriptions for legacy 200-char entries from surviving messages.
+
+    Returns ``(resolved_entries, recovered_updates)``. Unchanged when no entry
+    is potentially clipped, avoiding a full message scan on normal runs.
+    """
+    if not entries or not any(isinstance(entry, dict) and is_potentially_clipped_description(entry) for entry in entries):
+        return list(entries), []
+
+    message_run_ids: dict[int, str | None] = {}
+    current_run_id: str | None = None
+    for message in messages:
+        if is_genuine_user_message(message):
+            marker = message.additional_kwargs.get("run_id")
+            current_run_id = str(marker) if marker else None
+        message_run_ids[id(message)] = current_run_id
+
+    candidates_by_id: dict[str, list[tuple[str, str, str | None, str | None, str | None]]] = {}
+    for occurrence in pair_tool_call_results(messages):
+        if _tool_call_name(occurrence.tool_call) != "task":
+            continue
+        args = occurrence.args
+        full_description = str(args.get("description") or args.get("prompt") or "")
+        subagent_type = str(args.get("subagent_type") or "")
+        dispatch_id = occurrence.message.id if isinstance(occurrence.message.id, str) and occurrence.message.id else None
+        result_ref = str(occurrence.result.id or occurrence.call_id) if occurrence.result is not None else None
+        run_id = message_run_ids.get(id(occurrence.message))
+        candidates_by_id.setdefault(occurrence.call_id, []).append((full_description, subagent_type, dispatch_id, result_ref, run_id))
+
+    resolved: list[DelegationEntry] = []
+    recovered: list[DelegationEntry] = []
+    for entry in entries:
+        if not (isinstance(entry, dict) and is_potentially_clipped_description(entry)):
+            resolved.append(entry)
+            continue
+        entry_id = entry.get("id")
+        entry_description = entry["description"]
+        entry_subagent_type = entry.get("subagent_type", "")
+        entry_dispatch_id = entry.get("dispatch_message_id")
+        entry_run_id = entry.get("run_id")
+        entry_result_ref = entry.get("result_ref")
+        matches = [
+            cand
+            for cand in candidates_by_id.get(entry_id, ())
+            if cand[0][:_DESCRIPTION_CAP] == entry_description and cand[1] == entry_subagent_type and (not entry_dispatch_id or cand[2] == entry_dispatch_id) and (not entry_run_id or cand[4] is None or cand[4] == entry_run_id)
+        ]
+        if entry_result_ref and entry_result_ref != entry_id:
+            exact_ref_matches = [cand for cand in matches if cand[3] == entry_result_ref]
+            if exact_ref_matches:
+                matches = exact_ref_matches
+            else:
+                matches = [cand for cand in matches if cand[3] is None or cand[3] == entry_result_ref]
+        unique_descriptions = {cand[0] for cand in matches}
+        if len(unique_descriptions) == 1:
+            updated: DelegationEntry = {**entry, "description": next(iter(unique_descriptions)), "description_complete": True}
+            resolved.append(updated)
+            recovered.append(updated)
+        else:
+            resolved.append(entry)
+    return resolved, recovered
+
+
+def _render_description(description: str, pii_redaction_config: PiiRedactionConfig | None = None) -> str:
+    """Redact the full description before bounding it to ``_DESCRIPTION_CAP``."""
+    if not description:
+        return ""
+    if active_pii_detectors(pii_redaction_config):
+        bounded = redact_text_excerpts(description, [(0, min(len(description), _DESCRIPTION_CAP))], pii_redaction_config)[0]
+    else:
+        bounded = description[:_DESCRIPTION_CAP]
+    return _escape_context_text(bounded)
+
+
+def _render_entry_description(entry: DelegationEntry, pii_redaction_config: PiiRedactionConfig | None = None) -> str:
+    """Render an entry description, omitting unverified legacy 200-char slices under PII redaction."""
+    if active_pii_detectors(pii_redaction_config) and is_potentially_clipped_description(entry):
+        return _OMITTED_LEGACY_DESCRIPTION
+    return _render_description(entry["description"], pii_redaction_config)
+
+
+def _render_entry_line(entry: DelegationEntry, *, pii_redaction_config: PiiRedactionConfig | None = None) -> str:
     status = _escape_context_text(entry["status"])
-    description = _escape_context_text(entry["description"])
+    description = _render_entry_description(entry, pii_redaction_config)
     subagent_type = _escape_context_text(entry["subagent_type"])
     acceptance_verdict = validate_acceptance_verdict(entry.get("acceptance_verdict"))
     if entry["status"] == "cancelled" and entry.get("approval_denied") is True:
@@ -193,7 +286,9 @@ def _render_entry_line(entry: DelegationEntry) -> str:
     line = f"- [{status}] {description} (via {subagent_type}; {guidance})"
     result_brief = entry.get("result_brief")
     if result_brief:
-        line += f" -> {_escape_context_text(_bound_text(result_brief, _LEDGER_ENTRY_RESULT_RENDER_CAP))}"
+        # Redact before head/tail cropping so cuts never split a sensitive value.
+        redacted_brief = redact_text(result_brief, pii_redaction_config) or ""
+        line += f" -> {_escape_context_text(_bound_text(redacted_brief, _LEDGER_ENTRY_RESULT_RENDER_CAP))}"
     receipt_verdict = validate_receipt_verdict(entry.get("receipt_verdict"))
     if receipt_verdict is not None:
         segment = render_citation_verdict(receipt_verdict)
@@ -203,18 +298,18 @@ def _render_entry_line(entry: DelegationEntry) -> str:
         segment = render_acceptance_segment(acceptance_verdict)
         if segment:
             line += f" · {segment}"
-        gaps = _render_acceptance_gaps(acceptance_verdict)
+        gaps = _render_acceptance_gaps(acceptance_verdict, pii_redaction_config=pii_redaction_config)
         if gaps:
             line += f" · {gaps}"
     return line
 
 
-def render_delegation_ledger(entries: list[DelegationEntry], *, max_chars: int = _LEDGER_RENDER_CHAR_BUDGET) -> str:
+def render_delegation_ledger(entries: list[DelegationEntry], *, pii_redaction_config: PiiRedactionConfig | None = None, max_chars: int = _LEDGER_RENDER_CHAR_BUDGET) -> str:
     """Render the compact delegation ledger without supplemental excerpts."""
-    return _compact_ledger(entries, max_chars)[0]
+    return _compact_ledger(entries, max_chars, pii_redaction_config=pii_redaction_config)[0]
 
 
-def _compact_ledger(entries: list[DelegationEntry], max_chars: int) -> tuple[str, int]:
+def _compact_ledger(entries: list[DelegationEntry], max_chars: int, *, pii_redaction_config: PiiRedactionConfig | None = None) -> tuple[str, int]:
     """Return the original ledger and the number of visible entries, newest first."""
     if not entries:
         return "", 0
@@ -225,7 +320,7 @@ def _compact_ledger(entries: list[DelegationEntry], max_chars: int) -> tuple[str
     ]
     omitted = 0
     for index, entry in enumerate(reversed(entries)):
-        line = _render_entry_line(entry)
+        line = _render_entry_line(entry, pii_redaction_config=pii_redaction_config)
         if _fits_budget(lines, line, max_chars):
             lines.append(line)
             continue
@@ -253,27 +348,29 @@ def render_delegation_sections(entries: list[DelegationEntry], *, active_result_
     Keep excerpts in a separate section so compaction alone does not cause the
     append-only context to repeat the entire unchanged ledger.
     """
-    ledger, visible = _compact_ledger(entries, max_chars)
+    ledger, visible = _compact_ledger(entries, max_chars, pii_redaction_config=pii_redaction_config)
     sections = {"delegations": ledger} if ledger else {}
     if not visible or active_result_refs is None:
         return sections
 
-    candidates = [
-        (number, entry)
-        for number, entry in enumerate(reversed(entries[-visible:]), 1)
-        if entry["status"] == "completed" and isinstance(entry.get("result_ref"), str) and entry["result_ref"] and entry["result_ref"] not in active_result_refs and len(entry.get("result_brief") or "") > _LEDGER_ENTRY_RESULT_RENDER_CAP
-    ]
+    candidates: list[tuple[int, DelegationEntry, str]] = []
+    for number, entry in enumerate(reversed(entries[-visible:]), 1):
+        if entry["status"] != "completed" or not isinstance(entry.get("result_ref"), str) or not entry["result_ref"] or entry["result_ref"] in active_result_refs:
+            continue
+        # Redact before comparing length or cropping so candidacy matches the
+        # ledger line and neither cut can split a sensitive value.
+        brief = redact_text(entry.get("result_brief"), pii_redaction_config) or ""
+        if len(brief) > _LEDGER_ENTRY_RESULT_RENDER_CAP:
+            candidates.append((number, entry, brief))
     header = "## Additional task excerpts (numbered from newest in Work already delegated)"
     remaining = max_chars - len(ledger) - len("\n\n") - len(header)
     lines = [header]
-    for index, (number, entry) in enumerate(candidates):
-        prefix = f"- #{number} {_escape_context_text(entry['description'])} -> "
+    for index, (number, entry, brief) in enumerate(candidates):
+        prefix = f"- #{number} {_render_entry_description(entry, pii_redaction_config)} -> "
         share = remaining // (len(candidates) - index)
         budget = share - len(prefix) - 1  # newline
         if budget <= _LEDGER_ENTRY_RESULT_RENDER_CAP:
             continue
-        # Either cut can split a sensitive value before the model-request redactor sees it.
-        brief = redact_text(entry["result_brief"], pii_redaction_config) or ""
         cap = min(_COMPACTED_EXCERPT_CAP, budget)
         while cap > _LEDGER_ENTRY_RESULT_RENDER_CAP:
             excerpt = _escape_context_text(brief[:cap]) + ("..." if len(brief) > cap else "")

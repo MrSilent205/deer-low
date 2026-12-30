@@ -1,9 +1,19 @@
 """Tests for the durable subagent delegation ledger."""
 
-from langchain_core.messages import AIMessage, ToolMessage
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from deerflow.agents.middlewares.delegation_ledger import extract_delegations, render_delegation_ledger, render_delegation_sections
+from deerflow.agents.middlewares.delegation_ledger import (
+    _DESCRIPTION_CAP,
+    _OMITTED_LEGACY_DESCRIPTION,
+    extract_delegations,
+    recover_delegation_descriptions,
+    render_delegation_ledger,
+    render_delegation_sections,
+)
+from deerflow.agents.middlewares.pii_redaction_middleware import redact_text
 from deerflow.agents.thread_state import TERMINAL_STATUSES, merge_delegations
+from deerflow.config.pii_redaction_config import PiiRedactionConfig
 from deerflow.subagents.status_contract import SUBAGENT_STATUS_VALUES
 
 
@@ -506,6 +516,196 @@ class TestRenderDelegationLedger:
         assert "task 0" not in out
         assert "omitted from this model view" in out
 
+    @pytest.mark.parametrize("position", ["head-cut", "tail-cut"])
+    def test_render_delegation_ledger_redacts_result_brief_before_truncation(self, position):
+        policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+        email = "alex.smith@example.com"
+        if position == "head-cut":
+            brief = "x" * (80 - len("alex.smith@example") - 1) + " " + email + " " + "y" * 100
+        else:
+            brief = "x" * 120 + " " + email + " " + "y" * (35 - len("@example.com") - 1)
+        entry = {
+            **_entry("call_pii", "completed", description="research"),
+            "result_brief": brief,
+            "result_sha256": "x" * 64,
+            "result_ref": "tm_pii",
+        }
+
+        rendered = render_delegation_sections([entry], active_result_refs=None, pii_redaction_config=policy)["delegations"]
+
+        assert rendered == render_delegation_ledger([entry], pii_redaction_config=policy)
+        assert "alex.smith" not in rendered
+        assert "example.com" not in rendered
+        redacted = redact_text(brief, policy)
+        expected_head = redacted[:80].strip()
+        expected_tail = redacted[-35:].strip()
+        assert expected_head in rendered or expected_tail in rendered
+
+    @pytest.mark.parametrize("field", ["description", "prompt"])
+    def test_extract_keeps_full_description_and_render_redacts_before_200_char_cut(self, field):
+        policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+        email = "sample.owner@example.com"
+        raw_text = "x" * (200 - len("sample.owner@example") - 1) + " " + email + " trailing-after-cut"
+        args = {"subagent_type": "general-purpose", "prompt": raw_text} if field == "prompt" else {"description": raw_text, "prompt": "do task", "subagent_type": "general-purpose"}
+        messages = [
+            AIMessage(content="", tool_calls=[{"name": "task", "args": args, "id": "call_long_desc", "type": "tool_call"}]),
+            ToolMessage(
+                content="Task Succeeded. Result: done",
+                tool_call_id="call_long_desc",
+                id="tm_long_desc",
+                additional_kwargs={"subagent_status": "completed", "subagent_result_brief": "z" * 200, "subagent_result_sha256": "a" * 64},
+            ),
+        ]
+
+        entries = extract_delegations(messages)
+
+        assert entries[0]["description"] == raw_text
+
+        sections = render_delegation_sections(entries, active_result_refs=set(), pii_redaction_config=policy)
+        placeholder = redact_text(email, policy)
+        assert sections["delegations"] == render_delegation_ledger(entries, pii_redaction_config=policy)
+        for block in (sections["delegations"], sections["delegation_excerpts"]):
+            assert "sample.owner" not in block
+            assert "@example" not in block
+            assert "example.com" not in block
+            assert "trailing-after-cut" not in block
+            assert placeholder in block
+
+        # Re-rendering after a later policy change still sees the full source.
+        email_off = PiiRedactionConfig(enabled=True, redact_email=False, token_secret="synthetic-redaction-test-key")
+        assert "sample.owner@example" in render_delegation_ledger(entries, pii_redaction_config=email_off)
+        assert placeholder in render_delegation_ledger(entries, pii_redaction_config=policy)
+
+    def test_extract_marks_description_complete_only_at_or_above_legacy_cap(self):
+        email = "exact.owner@example.com"
+        exact_200 = "x" * (_DESCRIPTION_CAP - len(email) - 1) + " " + email
+        assert len(exact_200) == _DESCRIPTION_CAP
+        short = "short description"
+        over_200 = exact_200 + " extra"
+        messages = [
+            _ai_task_call("call_short", short),
+            _ai_task_call("call_exact", exact_200),
+            _ai_task_call("call_over", over_200),
+        ]
+
+        short_entry, exact_entry, over_entry = extract_delegations(messages)
+
+        assert "description_complete" not in short_entry
+        assert exact_entry["description_complete"] is True
+        assert over_entry["description_complete"] is True
+
+        policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+        rendered = render_delegation_ledger([exact_entry], pii_redaction_config=policy)
+        assert _OMITTED_LEGACY_DESCRIPTION not in rendered
+        assert "exact.owner" not in rendered
+        assert redact_text(email, policy) in rendered
+
+    def test_legacy_200_char_description_is_omitted_only_when_pii_redaction_active(self):
+        email = "sample.owner@example.com"
+        clipped = ("x" * (_DESCRIPTION_CAP - len("sample.owner@example") - 1) + " " + email)[:_DESCRIPTION_CAP]
+        assert clipped.endswith("sample.owner@example")
+        legacy_entry = {
+            **_entry("call_legacy", "completed", description=clipped),
+            "result_brief": "z" * 200,
+            "result_sha256": "x" * 64,
+            "result_ref": "tm_legacy",
+        }
+        assert "description_complete" not in legacy_entry
+
+        policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+        sections = render_delegation_sections([legacy_entry], active_result_refs=set(), pii_redaction_config=policy)
+        for block in (sections["delegations"], sections["delegation_excerpts"]):
+            assert "sample.owner" not in block
+            assert "@example" not in block
+            assert _OMITTED_LEGACY_DESCRIPTION in block
+
+        # Still omitted while other PII detectors remain active, because a
+        # non-email identifier could have been clipped at character 200.
+        email_off = PiiRedactionConfig(enabled=True, redact_email=False, token_secret="synthetic-redaction-test-key")
+        rendered_email_off = render_delegation_ledger([legacy_entry], pii_redaction_config=email_off)
+        assert _OMITTED_LEGACY_DESCRIPTION in rendered_email_off
+        assert "sample.owner" not in rendered_email_off
+
+        # Rendered normally when PII redaction is disabled.
+        for disabled in (None, PiiRedactionConfig(enabled=False)):
+            rendered_off = render_delegation_ledger([legacy_entry], pii_redaction_config=disabled)
+            assert _OMITTED_LEGACY_DESCRIPTION not in rendered_off
+            assert "sample.owner@example" in rendered_off
+
+    @pytest.mark.parametrize("field", ["description", "prompt"])
+    def test_recover_delegation_descriptions_restores_full_source_and_honors_identity(self, field):
+        email = "sample.owner@example.com"
+        raw_text = "x" * (_DESCRIPTION_CAP - len("sample.owner@example") - 1) + " " + email + " trailing-after-cut"
+        clipped = raw_text[:_DESCRIPTION_CAP]
+        args = {"subagent_type": "general-purpose", "prompt": raw_text} if field == "prompt" else {"description": raw_text, "prompt": "do task", "subagent_type": "general-purpose"}
+        messages = [
+            HumanMessage(content="turn 1", additional_kwargs={"run_id": "run-1"}),
+            AIMessage(id="ai-1", content="", tool_calls=[{"name": "task", "args": args, "id": "call_1", "type": "tool_call"}]),
+            ToolMessage(id="tm-1", content="done", tool_call_id="call_1"),
+        ]
+        legacy_entry = {
+            **_entry("call_1", "completed", description=clipped),
+            "run_id": "run-1",
+            "dispatch_message_id": "ai-1",
+            "result_ref": "tm-1",
+        }
+
+        resolved, recovered = recover_delegation_descriptions([legacy_entry], messages)
+
+        assert len(recovered) == 1
+        assert resolved[0]["description"] == raw_text
+        assert resolved[0]["description_complete"] is True
+
+        # Wrong dispatch_message_id or run_id must not recover from a different call.
+        wrong_dispatch = {**legacy_entry, "dispatch_message_id": "ai-other"}
+        wrong_run = {**legacy_entry, "run_id": "run-other"}
+        assert recover_delegation_descriptions([wrong_dispatch], messages)[1] == []
+        assert recover_delegation_descriptions([wrong_run], messages)[1] == []
+
+    def test_recover_delegation_descriptions_refuses_ambiguous_conflicting_tails(self):
+        prefix = "x" * _DESCRIPTION_CAP
+        messages = [
+            AIMessage(id="ai-1", content="", tool_calls=[{"name": "task", "args": {"description": prefix + " tail-a", "subagent_type": "general-purpose"}, "id": "call_dup", "type": "tool_call"}]),
+            AIMessage(id="ai-2", content="", tool_calls=[{"name": "task", "args": {"description": prefix + " tail-b", "subagent_type": "general-purpose"}, "id": "call_dup", "type": "tool_call"}]),
+        ]
+        legacy_entry = _entry("call_dup", "completed", description=prefix)
+
+        resolved, recovered = recover_delegation_descriptions([legacy_entry], messages)
+
+        assert recovered == []
+        assert resolved == [legacy_entry]
+        assert "description_complete" not in resolved[0]
+
+    def test_merge_delegations_preserves_description_complete_for_unchanged_description(self):
+        raw_desc = "x" * _DESCRIPTION_CAP
+        existing = [{**_entry("a", "in_progress", description=raw_desc), "description_complete": True}]
+        same_desc_update = [_entry("a", "completed", description=raw_desc)]
+        changed_desc_update = [_entry("a", "completed", description="y" * _DESCRIPTION_CAP)]
+
+        merged_same = merge_delegations(existing, same_desc_update)
+        merged_changed = merge_delegations(existing, changed_desc_update)
+
+        assert merged_same[0]["description_complete"] is True
+        assert "description_complete" not in merged_changed[0]
+
+    def test_render_delegation_ledger_redacts_description_in_ledger_and_excerpts(self):
+        policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+        email = "desc.owner@example.com"
+        entry = {
+            **_entry("call_desc", "completed", description=f"audit {email} account"),
+            "result_brief": "x" * 200,
+            "result_sha256": "x" * 64,
+            "result_ref": "tm_desc",
+        }
+
+        sections = render_delegation_sections([entry], active_result_refs=set(), pii_redaction_config=policy)
+
+        assert sections["delegations"] == render_delegation_ledger([entry], pii_redaction_config=policy)
+        assert "desc.owner" not in sections["delegations"] and "example.com" not in sections["delegations"]
+        assert "desc.owner" not in sections["delegation_excerpts"] and "example.com" not in sections["delegation_excerpts"]
+        assert redact_text(email, policy) in sections["delegations"]
+        assert redact_text(email, policy) in sections["delegation_excerpts"]
+
 
 def _verdict(*, resolved=("r1",), failed=(), unknown=(), no_claims=False):
     return {
@@ -632,3 +832,28 @@ class TestAcceptanceVerdictRendering:
 
         assert "write report" in rendered
         assert "acceptance:" not in rendered
+
+    def test_acceptance_gaps_redact_criterion_and_detail_before_truncation(self):
+        policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+        email_c = "crit.owner@example.com"
+        email_d = "det.owner@example.com"
+        criterion = "x" * (106 - len("crit.owner@example") - 1) + " " + email_c + " " + "y" * 100
+        detail = "x" * (80 - len("det.owner@example") - 1) + " " + email_d + " " + "y" * 100
+        entry = {
+            **_entry("c_pii", "completed", description="verify"),
+            "acceptance_verdict": {
+                "source": "acceptance_checklist",
+                "requirement": "delegation_acceptance_criteria",
+                "leaves": [
+                    {"criterion": criterion, "family": "tests_passed", "checked": True, "holds": False, "detail": detail},
+                ],
+                "unchecked": [],
+                "all_hold": False,
+            },
+        }
+
+        rendered = render_delegation_sections([entry], active_result_refs=None, pii_redaction_config=policy)["delegations"]
+
+        assert "crit.owner" not in rendered
+        assert "det.owner" not in rendered
+        assert "example.com" not in rendered
