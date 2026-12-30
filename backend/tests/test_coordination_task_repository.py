@@ -31,7 +31,8 @@ from deerflow.persistence.postgres_schema import build_asyncpg_connect_args
 from deerflow.persistence.user.im_notifications import DISABLED_BY_OWNER, ImNotificationPreferencesRepository
 
 _FEISHU_ORIGIN = {"provider": "feishu", "account_id": "ou_owner", "chat_id": "oc_private"}
-HEAD = "0072_scheduled_cron_cursor"
+HEAD = "0073_subagent_checkpoint_writers"
+SCHEDULED_CRON_CURSOR_REVISION = "0072_scheduled_cron_cursor"
 BATCH_CLAIM_ORDER_REVISION = "0071_batch_claim_order_index"
 GROUP_SHARED_AGENTS_REVISION = "0070_group_shared_agents"
 BATCH_RECOVERY_REVISION = "0069_batch_recovery"
@@ -400,7 +401,8 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
     script = ScriptDirectory.from_config(config)
     assert script.get_current_head() == HEAD
     assert bootstrap._get_head_revision() == HEAD
-    assert script.get_revision(HEAD).down_revision == BATCH_CLAIM_ORDER_REVISION
+    assert script.get_revision(HEAD).down_revision == SCHEDULED_CRON_CURSOR_REVISION
+    assert script.get_revision(SCHEDULED_CRON_CURSOR_REVISION).down_revision == BATCH_CLAIM_ORDER_REVISION
     assert script.get_revision(BATCH_CLAIM_ORDER_REVISION).down_revision == GROUP_SHARED_AGENTS_REVISION
     assert script.get_revision(GROUP_SHARED_AGENTS_REVISION).down_revision == BATCH_RECOVERY_REVISION
     assert script.get_revision(BATCH_RECOVERY_REVISION).down_revision == COORDINATION_REVISION
@@ -466,7 +468,7 @@ async def test_coordination_migration_matches_model_and_downgrades(database):
         tables_after = await conn.run_sync(lambda sync: set(inspect(sync).get_table_names()))
         columns_after = await conn.run_sync(lambda sync: {item["name"] for item in inspect(sync).get_columns("coord_tasks")})
         indexes_after = await conn.run_sync(lambda sync: {index["name"] for index in inspect(sync).get_indexes("coord_tasks")})
-        assert tables_after == tables_before - {"user_groups", "agent_shares"}
+        assert tables_after == tables_before - {"user_groups", "agent_shares", "subagent_checkpoint_writers"}
         assert columns_after == columns_at_0066
         assert indexes_after == indexes_at_0066 - {task_list_index.name}
         assert "channel_origin" in columns_after
