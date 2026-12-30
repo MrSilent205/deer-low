@@ -142,7 +142,7 @@ function promptMessageFiles(message: PromptInputMessage) {
 
 export function SidecarPanel({ className }: { className?: string }) {
   const { t } = useI18n();
-  const { user } = useAuth();
+  const { user, refreshUser } = useAuth();
   const canDeleteThreads = hasPermission(user, PERMISSIONS.THREADS_DELETE);
   const sidecar = useSidecar();
   const { thread: parentThread } = useParentThread();
@@ -198,6 +198,9 @@ export function SidecarPanel({ className }: { className?: string }) {
     context: sidecar.context,
     isMock: sidecar.isMock,
     hiddenFromThreadLists: true,
+    onPermissionDenied: () => {
+      void refreshUser();
+    },
     onStart: (createdThreadId) => {
       sidecar.setSidecarThreadId(createdThreadId);
     },
